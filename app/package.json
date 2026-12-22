@@ -1,0 +1,12 @@
+{
+  "name": "local-ai-security-tutor-demo",
+  "version": "1.0.0",
+  "description": "Minimal HTTP demo app for SBOM/CVE local mentor review lab",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "4.21.1"
+  }
+}
