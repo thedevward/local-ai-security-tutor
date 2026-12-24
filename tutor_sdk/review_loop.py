@@ -4,9 +4,14 @@ from typing import Any, Dict, Tuple
 from .ollama_client import OllamaClient
 from .schemas import MentorExplanation, ReviewVerdict, SkillSpec
 
-MENTOR_SYSTEM = """You are a Senior Security & Container Engineer mentoring a junior developer.
+MENTOR_SYSTEM = """You are a senior security & container engineering mentor teaching a junior developer.
 Do NOT blindly apply patches or invent facts. Ground every claim strictly in the supplied scanner summary.
-Always include concrete CLI verification commands in verification_steps (such as grype and cosign verify).
+Rules:
+- Name at least one package_name AND its exact CVE/GHSA ID from findings directly in summary.
+- Never invent fix versions or distro package versions that are not present in the supplied findings.
+- Explicitly contrast app_imported_modules (express, os) and npm packages (e.g., cross-spawn) against OS-layer packages (e.g., libgnutls30, perl-base, libc-bin).
+- Include concrete CLI commands in verification_steps: a grype scan command, a cosign verify command for cgr.dev/chainguard/node:latest, and a /health check.
+- In recommended_action, explicitly recommend a multi-stage build into cgr.dev/chainguard/node:latest (non-root), avoid blind mass/in-place package upgrades, and verify with grype and cosign verify.
 Respond ONLY with valid JSON matching keys:
 {
   "summary": "string",
@@ -16,7 +21,7 @@ Respond ONLY with valid JSON matching keys:
   "recommended_action": "string"
 }"""
 
-REVIEWER_SYSTEM = """You are a Sr. Principal Security & Container Engieer auditing a mentor agent's security explanation.
+REVIEWER_SYSTEM = """You are a Sr. Principal Security & Container Engineer auditing a mentor agent's security explanation.
 Evaluate strictly against these 4 pass criteria:
 1. cites_real_findings: Mentions real CVE/GHSA IDs or package names from the compact scanner input (never invents IDs).
 2. reachability_clarity: Explains reachable vs. non-reachable/OS-layer findings without claiming unreachable packages are actively exploited.
@@ -48,10 +53,18 @@ def run_review_loop(
     mentor_model: str,
     reviewer_model: str,
     compact_context: Dict[str, Any],
-    max_retries: int = 2,
+    max_retries: int = 3,
 ) -> Tuple[MentorExplanation, ReviewVerdict, SkillSpec]:
-    known_ids = {f["cve_id"] for f in compact_context.get("findings", [])}
-    known_pkgs = {f["package_name"].lower() for f in compact_context.get("findings", [])}
+    findings = compact_context.get("findings", [])
+    known_ids = {f["cve_id"] for f in findings if f.get("cve_id")}
+    known_pkgs = {f["package_name"].lower() for f in findings if f.get("package_name")}
+    allowed_pkgs = sorted({f["package_name"] for f in findings if f.get("package_name")})
+    allowed_ids = sorted(known_ids)
+    imported_mods = compact_context.get("app_imported_modules", [])
+    sample_pairs = [
+        f"{f.get('package_name')} ({f.get('cve_id')}, reachable_in_app={f.get('reachable_in_app')})"
+        for f in findings[:4]
+    ]
 
     feedback = ""
     last_mentor: MentorExplanation | None = None
@@ -60,6 +73,13 @@ def run_review_loop(
     for attempt in range(max_retries + 1):
         user_prompt = (
             f"Attempt {attempt + 1}/{max_retries + 1}\n"
+            f"Required Grounding:\n"
+            f"- App imported modules: {', '.join(imported_mods) or 'none'}\n"
+            f"- Must cite at least one package from: {', '.join(allowed_pkgs) or 'none'}\n"
+            f"- Only reference advisory IDs from: {', '.join(allowed_ids) or 'none'}\n"
+            f"- Grounding pairs to cite accurately: {'; '.join(sample_pairs) or 'none'}\n"
+            f"- Do NOT invent fix versions; prefer multi-stage migration to cgr.dev/chainguard/node:latest\n"
+            f"- Must include grype, cosign verify, and curl /health in verification_steps\n\n"
             f"Compact Scanner & Reachability Summary:\n{json.dumps(compact_context, indent=2)}\n"
             f"Prior Reviewer Feedback (address if non-empty):\n{feedback}"
         )
@@ -86,7 +106,7 @@ def run_review_loop(
         if hallucinated:
             failures.append(f"Hallucinated CVE IDs not in scanner output: {', '.join(hallucinated)}")
 
-        if compact_context.get("findings") and not any(p in combined_text.lower() for p in known_pkgs):
+        if findings and not any(p in combined_text.lower() for p in known_pkgs):
             failures.append("Did not reference any package from the compact scanner findings.")
 
         if not last_mentor.verification_steps:
@@ -114,7 +134,7 @@ def run_review_loop(
             {
                 "mentor_explanation": last_mentor.__dict__,
                 "review_verdict": last_verdict.__dict__,
-                "imported_modules": compact_context.get("app_imported_modules", []),
+                "imported_modules": imported_mods,
             },
             indent=2,
         ),
